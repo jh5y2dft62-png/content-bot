@@ -19,7 +19,7 @@ STORAGE_FILE = "users.json"
 PRICE_STARS = 100
 
 # Вставьте свой Telegram ID сюда, чтобы у вас был безлимит
-ADMIN_ID = 123456789  # <-- ОБЯЗАТЕЛЬНО ЗАМЕНИТЕ НА ВАШ ID (цифры)
+ADMIN_ID = 985422813  # <-- ОБЯЗАТЕЛЬНО ЗАМЕНИТЕ НА ВАШ ID (цифры)
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())

@@ -2,15 +2,17 @@ import asyncio
 import os
 import json
 import aiohttp
+import io
 from datetime import datetime, timedelta
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, PreCheckoutQuery, LabeledPrice
+from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, PreCheckoutQuery, LabeledPrice, BufferedInputFile
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from pollinations import Pollinations
+from PIL import Image, ImageDraw, ImageFont
 
 # === НАСТРОЙКИ ===
 BOT_TOKEN = os.getenv("BOT_TOKEN", "ВСТАВЬ_ТОКЕН_БОТА")
@@ -18,8 +20,8 @@ GROQ_KEY = os.getenv("GROQ_KEY", "ВСТАВЬ_КЛЮЧ_GROQ")
 STORAGE_FILE = "users.json"
 PRICE_STARS = 100
 
-# Вставьте свой Telegram ID сюда, чтобы у вас был безлимит
-ADMIN_ID = 985422813  # <-- ОБЯЗАТЕЛЬНО ЗАМЕНИТЕ НА ВАШ ID (цифры)
+# ВАШ TELEGRAM ID (чтобы у вас был безлимит). Узнать можно в @userinfobot
+ADMIN_ID = 123456789  # <-- ЗАМЕНИТЕ НА ВАШ ID
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
@@ -45,18 +47,11 @@ def get_user(uid: int):
         save_users(users)
     return users[uid]
 
-# --- Улучшение промпта для картинок (через Groq) ---
+# --- Улучшение промпта для картинок ---
 async def enhance_image_prompt(user_prompt: str) -> str:
     headers = {"Authorization": f"Bearer {GROQ_KEY}", "Content-Type": "application/json"}
-    prompt = (
-        f"You are a professional prompt engineer for AI image generation. "
-        f"Translate the following user request to English and turn it into a highly detailed, descriptive prompt "
-        f"for a photorealistic, high-quality image. Add keywords like 'photorealistic, 8k, highly detailed, cinematic lighting' if appropriate. "
-        f"Return ONLY the final English prompt, without any introductory text, quotes, or explanations.\n\n"
-        f"User request: {user_prompt}"
-    )
+    prompt = f"Translate to English, add keywords for a beautiful image (photorealistic, 8k): {user_prompt}. Return ONLY the prompt."
     data = {"model": "openai/gpt-oss-120b", "messages": [{"role": "user", "content": prompt}]}
-    
     async with aiohttp.ClientSession() as session:
         async with session.post("https://api.groq.com/openai/v1/chat/completions", headers=headers, json=data) as resp:
             if resp.status == 200:
@@ -64,13 +59,56 @@ async def enhance_image_prompt(user_prompt: str) -> str:
                 return result['choices'][0]['message']['content'].strip()
             return user_prompt
 
-# --- Генерация текста ---
-async def generate_post(topic: str) -> str:
+# --- Наложение текста на картинку (Pillow) ---
+async def add_text_to_image(image_url: str, text: str) -> BufferedInputFile:
+    # 1. Скачиваем картинку
+    async with aiohttp.ClientSession() as session:
+        async with session.get(image_url) as resp:
+            image_data = await resp.read()
+    
+    # 2. Открываем в Pillow
+    img = Image.open(io.BytesIO(image_data)).convert("RGBA")
+    draw = ImageDraw.Draw(img)
+    
+    # Загружаем шрифт (стандартный на сервере)
+    try:
+        font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 60)
+    except IOError:
+        font = ImageFont.load_default()
+
+    # 3. Рассчитываем позицию текста (по центру, чуть выше низа)
+    bbox = draw.textbbox((0, 0), text, font=font)
+    text_width = bbox[2] - bbox[0]
+    text_height = bbox[3] - bbox[1]
+    
+    x = (img.width - text_width) / 2
+    y = img.height - text_height - 100 # Отступ снизу
+    
+    # 4. Рисуем обводку и сам текст
+    outline_color = "black"
+    text_color = "white"
+    for adj in range(-3, 4):
+        draw.text((x+adj, y), text, font=font, fill=outline_color)
+        draw.text((x, y+adj), text, font=font, fill=outline_color)
+    draw.text((x, y), text, font=font, fill=text_color)
+    
+    # 5. Сохраняем в память и возвращаем как файл
+    output = io.BytesIO()
+    img.convert("RGB").save(output, format="JPEG")
+    output.seek(0)
+    return BufferedInputFile(output.read(), filename="image_with_text.jpg")
+
+# --- Генерация контента (Текст) ---
+async def generate_content(topic: str, style: str, is_weekly: bool = False) -> str:
     headers = {"Authorization": f"Bearer {GROQ_KEY}", "Content-Type": "application/json"}
-    prompt = (
-        f"Ты — профессиональный SMM-специалист. Напиши пост на тему: {topic}.\n"
-        f"Требования: 1. Цепляющий заголовок с эмодзи. 2. Текст (3-4 абзаца). 3. Призыв к действию. 4. 10 хэштегов."
-    )
+    style_desc = {"friendly": "дружелюбный", "business": "деловой", "selling": "продающий", "expert": "экспертный"}
+    tone = style_desc.get(style, "нейтральный")
+
+    if is_weekly:
+        prompt = f"Составь контент-план на 7 дней для: {topic}. Тон: {tone}. Для каждого дня (Пн-Вс) напиши идею и заголовок."
+    else:
+        prompt = f"Напиши пост на тему: {topic}. Тон: {tone}. Формат: Заголовок с эмодзи, 3-4 абзаца, призыв к действию, 10 хэштегов."
+        
     data = {"model": "openai/gpt-oss-120b", "messages": [{"role": "user", "content": prompt}]}
     async with aiohttp.ClientSession() as session:
         async with session.post("https://api.groq.com/openai/v1/chat/completions", headers=headers, json=data) as resp:
@@ -79,23 +117,13 @@ async def generate_post(topic: str) -> str:
                 return result['choices'][0]['message']['content']
             return "⚠️ Ошибка нейросети."
 
-# --- Генерация картинки ---
-async def generate_image(prompt: str) -> str:
-    enhanced_prompt = await enhance_image_prompt(prompt)
-    image_url = pollinations_client.generate_image(enhanced_prompt, width=1024, height=1024)
-    return image_url
-
 # --- Проверка лимита ---
 def check_limit(uid: int):
-    if uid == ADMIN_ID:
-        return True, "Режим создателя (безлимит)"
-        
+    if uid == ADMIN_ID: return True, "Режим создателя"
     user = get_user(uid)
     if user["sub_until"]:
         if datetime.now() < datetime.fromisoformat(user["sub_until"]):
             return True, "Подписка активна"
-        user["sub_until"] = None
-        save_users(users)
     if user["free_gens"] > 0:
         user["free_gens"] -= 1
         save_users(users)
@@ -105,115 +133,185 @@ def check_limit(uid: int):
 # --- Клавиатуры ---
 def main_menu():
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="✍️ Написать пост", callback_data="mode_text")],
-        [InlineKeyboardButton(text="🎨 Сгенерировать картинку", callback_data="mode_image")],
+        [InlineKeyboardButton(text="✍️ Обычный пост", callback_data="action_post")],
+        [InlineKeyboardButton(text="📅 План на неделю", callback_data="action_week")],
+        [InlineKeyboardButton(text="🎨 Картинка с текстом", callback_data="action_image")],
     ])
 
-def back_to_menu_kb():
+def style_menu():
     return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="😊 Дружелюбный", callback_data="style_friendly")],
+        [InlineKeyboardButton(text="👔 Деловой", callback_data="style_business")],
+        [InlineKeyboardButton(text="🚀 Продающий", callback_data="style_selling")],
+        [InlineKeyboardButton(text="🧠 Экспертный", callback_data="style_expert")],
+        [InlineKeyboardButton(text="⬅️ Назад", callback_data="back_main")],
+    ])
+
+def post_actions_kb(text: str):
+    # Кнопка публикации
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📢 Опубликовать в канал", callback_data="publish_channel")],
         [InlineKeyboardButton(text="⬅️ В главное меню", callback_data="back_main")]
     ])
 
+def back_to_menu_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ В главное меню", callback_data="back_main")]])
+
 def buy_kb():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=f"💳 Купить безлимит ({PRICE_STARS} Stars)", callback_data="buy_sub")]
-    ])
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=f"💳 Купить безлимит ({PRICE_STARS} Stars)", callback_data="buy_sub")]])
 
 # --- Состояния ---
 class GenState(StatesGroup):
-    waiting_topic = State()
+    waiting_style = State()
+    waiting_topic_post = State()
+    waiting_topic_week = State()
     waiting_image_prompt = State()
+    waiting_image_text = State()
+    waiting_channel_id = State()
 
 # --- Хендлеры ---
 @dp.message(CommandStart())
 async def start(msg: Message):
     get_user(msg.from_user.id)
     await msg.answer(
-        "Привет! Я — твой SMM-помощник. 🤖\n"
-        "Я умею писать посты и генерировать картинки.\n"
-        "Тебе доступно **3 бесплатные попытки**.",
-        reply_markup=main_menu(),
-        parse_mode="Markdown"
+        "Привет! Я — твой SMM-помощник. 🤖\nТеперь я умею накладывать текст на картинки и публиковать посты!\nТебе доступно **3 бесплатные попытки**.",
+        reply_markup=main_menu(), parse_mode="Markdown"
     )
 
 @dp.callback_query(F.data == "back_main")
 async def cb_back_main(call: CallbackQuery, state: FSMContext):
     await state.clear()
-    try:
-        # Пытаемся удалить предыдущее сообщение (будь то фото или текст)
-        await call.message.delete()
-    except Exception:
-        pass 
-        
-    # Отправляем новое сообщение с меню
-    await call.message.answer(
-        "Главное меню. Выбери действие:", 
-        reply_markup=main_menu()
-    )
+    try: await call.message.delete()
+    except: pass 
+    await call.message.answer("Главное меню:", reply_markup=main_menu())
     await call.answer()
 
-@dp.callback_query(F.data == "mode_text")
-async def mode_text(call: CallbackQuery, state: FSMContext):
-    await state.set_state(GenState.waiting_topic)
-    await call.message.edit_text(
-        "Напиши тему для поста (например: «Открытие кофейни»).",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="back_main")]])
-    )
+# --- Выбор стиля ---
+@dp.callback_query(F.data == "action_post")
+async def action_post(call: CallbackQuery, state: FSMContext):
+    await state.set_state(GenState.waiting_style)
+    await state.update_data(is_weekly=False)
+    await call.message.edit_text("Выбери стиль:", reply_markup=style_menu())
     await call.answer()
 
-@dp.callback_query(F.data == "mode_image")
-async def mode_image(call: CallbackQuery, state: FSMContext):
-    await state.set_state(GenState.waiting_image_prompt)
-    await call.message.edit_text(
-        "Опиши картинку (например: «Кружка с надписью батя»).",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="back_main")]])
-    )
+@dp.callback_query(F.data == "action_week")
+async def action_week(call: CallbackQuery, state: FSMContext):
+    await state.set_state(GenState.waiting_style)
+    await state.update_data(is_weekly=True)
+    await call.message.edit_text("Выбери стиль:", reply_markup=style_menu())
     await call.answer()
 
-@dp.message(GenState.waiting_topic)
-async def handle_text(msg: Message, state: FSMContext):
-    uid = msg.from_user.id
-    allowed, reason = check_limit(uid)
+@dp.callback_query(GenState.waiting_style, F.data.startswith("style_"))
+async def set_style(call: CallbackQuery, state: FSMContext):
+    await state.update_data(style=call.data.split("_")[1])
+    data = await state.get_data()
+    if data.get("is_weekly"):
+        await state.set_state(GenState.waiting_topic_week)
+        await call.message.edit_text("Напиши нишу/тему для плана:")
+    else:
+        await state.set_state(GenState.waiting_topic_post)
+        await call.message.edit_text("Напиши тему для поста:")
+    await call.answer()
+
+# --- Генерация ---
+@dp.message(GenState.waiting_topic_post)
+async def handle_post(msg: Message, state: FSMContext):
+    allowed, reason = check_limit(msg.from_user.id)
     if not allowed:
         await msg.answer("😔 Лимит исчерпан. Купи безлимит!", reply_markup=buy_kb())
         return
-    wait_msg = await msg.answer(f"⏳ Пишу пост... ({reason})")
-    post_text = await generate_post(msg.text)
+    data = await state.get_data()
+    wait_msg = await msg.answer(f"⏳ Пишу... ({reason})")
+    text = await generate_content(msg.text, data.get("style", "friendly"))
     await wait_msg.delete()
-    
-    await msg.answer(post_text, parse_mode="Markdown", reply_markup=back_to_menu_kb())
+    await msg.answer(text, parse_mode="Markdown", reply_markup=post_actions_kb(text))
     await state.clear()
 
-@dp.message(GenState.waiting_image_prompt)
-async def handle_image(msg: Message, state: FSMContext):
-    uid = msg.from_user.id
-    allowed, reason = check_limit(uid)
+@dp.message(GenState.waiting_topic_week)
+async def handle_week(msg: Message, state: FSMContext):
+    allowed, reason = check_limit(msg.from_user.id)
     if not allowed:
-        await msg.answer("😔 Лимит исчерпан. Купи безлимит!", reply_markup=buy_kb())
+        await msg.answer("😔 Лимит исчерпан.", reply_markup=buy_kb())
         return
-    wait_msg = await msg.answer(f"🎨 Улучшаю промпт и рисую... ({reason})")
-    image_url = await generate_image(msg.text)
+    data = await state.get_data()
+    wait_msg = await msg.answer(f"⏳ Составляю план... ({reason})")
+    text = await generate_content(msg.text, data.get("style", "friendly"), is_weekly=True)
     await wait_msg.delete()
+    await msg.answer(text, parse_mode="Markdown", reply_markup=back_to_menu_kb())
+    await state.clear()
+
+# --- Картинка с текстом ---
+@dp.callback_query(F.data == "action_image")
+async def action_image(call: CallbackQuery, state: FSMContext):
+    await state.set_state(GenState.waiting_image_prompt)
+    await call.message.edit_text("Опиши картинку (что нарисовать):", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="back_main")]]))
+    await call.answer()
+
+@dp.message(GenState.waiting_image_prompt)
+async def handle_image_prompt(msg: Message, state: FSMContext):
+    await state.update_data(image_prompt=msg.text)
+    await state.set_state(GenState.waiting_image_text)
+    await msg.answer("Теперь напиши текст, который нужно наложить на картинку (например: 'СКИДКА 20%'):")
+
+@dp.message(GenState.waiting_image_text)
+async def handle_image_text(msg: Message, state: FSMContext):
+    allowed, reason = check_limit(msg.from_user.id)
+    if not allowed:
+        await msg.answer("😔 Лимит исчерпан.", reply_markup=buy_kb())
+        return
     
-    await msg.answer_photo(
-        photo=image_url, 
-        caption=f"Готово! Промпт: {msg.text}",
-        reply_markup=back_to_menu_kb()
+    data = await state.get_data()
+    wait_msg = await msg.answer(f"🎨 Рисую и накладываю текст... ({reason})")
+    
+    enhanced = await enhance_image_prompt(data["image_prompt"])
+    image_url = pollinations_client.generate_image(enhanced, width=1024, height=1024)
+    
+    try:
+        final_photo = await add_text_to_image(image_url, msg.text)
+        await wait_msg.delete()
+        await msg.answer_photo(photo=final_photo, caption=f"Готово!", reply_markup=back_to_menu_kb())
+    except Exception as e:
+        await wait_msg.delete()
+        await msg.answer(f"Ошибка при создании картинки. Попробуйте еще раз.", reply_markup=back_to_menu_kb())
+        
+    await state.clear()
+
+# --- Автопостинг в канал ---
+@dp.callback_query(F.data == "publish_channel")
+async def ask_channel(call: CallbackQuery, state: FSMContext):
+    # Сохраняем текст поста, который нужно опубликовать
+    post_text = call.message.text or call.message.caption
+    await state.update_data(post_to_publish=post_text)
+    await state.set_state(GenState.waiting_channel_id)
+    await call.message.answer(
+        "Чтобы опубликовать пост, отправь мне юзернейм твоего канала (например: `@my_awesome_channel`).\n\n"
+        "⚠️ **Важно:** Я должен быть добавлен в этот канал как администратор с правом публикации сообщений.",
+        parse_mode="Markdown"
     )
+    await call.answer()
+
+@dp.message(GenState.waiting_channel_id)
+async def do_publish(msg: Message, state: FSMContext):
+    channel_id = msg.text.strip()
+    if not channel_id.startswith("@"):
+        channel_id = "@" + channel_id
+        
+    data = await state.get_data()
+    post_text = data.get("post_to_publish")
+    
+    try:
+        # Пробуем отправить сообщение в канал
+        await bot.send_message(chat_id=channel_id, text=post_text, parse_mode="Markdown")
+        await msg.answer("✅ Пост успешно опубликован в канале!", reply_markup=back_to_menu_kb())
+    except Exception as e:
+        await msg.answer(f"❌ Не удалось опубликовать. Убедитесь, что бот добавлен в канал {channel_id} как администратор.", reply_markup=back_to_menu_kb())
+        
     await state.clear()
 
 # --- Оплата ---
 @dp.callback_query(F.data == "buy_sub")
 async def send_invoice(call: CallbackQuery):
-    await bot.send_invoice(
-        chat_id=call.from_user.id,
-        title="Безлимит на 30 дней",
-        description="Генерация постов и картинок без ограничений.",
-        payload="sub_30_days",
-        provider_token="",
-        currency="XTR",
-        prices=[LabeledPrice(label="Подписка", amount=PRICE_STARS)],
-    )
+    await bot.send_invoice(chat_id=call.from_user.id, title="Безлимит", description="Без ограничений", payload="sub", provider_token="", currency="XTR", prices=[LabeledPrice(label="Подписка", amount=PRICE_STARS)])
     await call.answer()
 
 @dp.pre_checkout_query()
@@ -222,16 +320,13 @@ async def pre_checkout(pre_checkout_q: PreCheckoutQuery):
 
 @dp.message(F.successful_payment)
 async def success_payment(msg: Message):
-    uid = msg.from_user.id
-    user = get_user(uid)
-    new_date = datetime.now() + timedelta(days=30)
-    user["sub_until"] = new_date.isoformat()
+    user = get_user(msg.from_user.id)
+    user["sub_until"] = (datetime.now() + timedelta(days=30)).isoformat()
     save_users(users)
-    await msg.answer(f"🎉 Оплата прошла! Безлимит до {new_date.strftime('%d.%m.%Y')}.", reply_markup=back_to_menu_kb())
+    await msg.answer("🎉 Оплата прошла! Безлимит активирован.", reply_markup=back_to_menu_kb())
 
 # --- Веб-сервер ---
-async def handle(request):
-    return web.Response(text="Content Bot is running!")
+async def handle(request): return web.Response(text="Bot is running!")
 
 async def main():
     app = web.Application()

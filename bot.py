@@ -19,7 +19,7 @@ STORAGE_FILE = "users.json"
 PRICE_STARS = 100
 
 # Вставьте свой Telegram ID сюда, чтобы у вас был безлимит
-ADMIN_ID = 123456789  # <-- ЗАМЕНИТЕ НА ВАШ ID (цифры)
+ADMIN_ID = 123456789  # <-- ОБЯЗАТЕЛЬНО ЗАМЕНИТЕ НА ВАШ ID (цифры)
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
@@ -139,7 +139,14 @@ async def start(msg: Message):
 @dp.callback_query(F.data == "back_main")
 async def cb_back_main(call: CallbackQuery, state: FSMContext):
     await state.clear()
-    await call.message.edit_text(
+    try:
+        # Пытаемся удалить предыдущее сообщение (будь то фото или текст)
+        await call.message.delete()
+    except Exception:
+        pass 
+        
+    # Отправляем новое сообщение с меню
+    await call.message.answer(
         "Главное меню. Выбери действие:", 
         reply_markup=main_menu()
     )
@@ -174,7 +181,6 @@ async def handle_text(msg: Message, state: FSMContext):
     post_text = await generate_post(msg.text)
     await wait_msg.delete()
     
-    # Отправляем текст с кнопкой возврата
     await msg.answer(post_text, parse_mode="Markdown", reply_markup=back_to_menu_kb())
     await state.clear()
 
@@ -189,7 +195,6 @@ async def handle_image(msg: Message, state: FSMContext):
     image_url = await generate_image(msg.text)
     await wait_msg.delete()
     
-    # Отправляем картинку с кнопкой возврата
     await msg.answer_photo(
         photo=image_url, 
         caption=f"Готово! Промпт: {msg.text}",

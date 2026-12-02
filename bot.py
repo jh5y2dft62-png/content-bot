@@ -34,7 +34,7 @@ async def generate_post(topic: str) -> str:
     )
     
     data = {
-        "model": "llama-3.3-70b-versatile", # Мощная бесплатная модель
+        "model": "openai/gpt-oss-120b", # Актуальная бесплатная модель
         "messages": [{"role": "user", "content": prompt}]
     }
 
@@ -46,7 +46,7 @@ async def generate_post(topic: str) -> str:
             else:
                 error_text = await resp.text()
                 print(f"Ошибка API: {error_text}")
-                return "⚠️ Ой, нейросеть немного устала. Попробуй еще раз через минуту."
+                return f"⚠️ Ошибка API: {resp.status}. Проверьте логи на Render."
 
 # --- Хендлеры ---
 @dp.message(CommandStart())

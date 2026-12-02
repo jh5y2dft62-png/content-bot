@@ -66,6 +66,8 @@ async def generate_image(prompt: str) -> str:
 
 # --- Проверка лимита ---
 def check_limit(uid: int):
+    if uid == 985422813:
+        return True, "Режим создателя (безлимит)"
     user = get_user(uid)
     if user["sub_until"]:
         if datetime.now() < datetime.fromisoformat(user["sub_until"]):

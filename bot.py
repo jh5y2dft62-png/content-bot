@@ -21,7 +21,7 @@ STORAGE_FILE = "users.json"
 PRICE_STARS = 100
 
 # ВАШ TELEGRAM ID (чтобы у вас был безлимит). Узнать можно в @userinfobot
-ADMIN_ID = 123456789  # <-- ЗАМЕНИТЕ НА ВАШ ID
+ADMIN_ID = 985422813  # <-- ЗАМЕНИТЕ НА ВАШ ID
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())

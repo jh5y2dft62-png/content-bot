@@ -20,7 +20,8 @@ HF_TOKEN = os.getenv("HF_TOKEN", "ВСТАВЬ_КЛЮЧ_HUGGINGFACE")
 STORAGE_FILE = "users.json"
 PRICE_STARS = 100
 
-ADMIN_ID = 123456789  # <-- ЗАМЕНИТЕ НА ВАШ ID ИЗ TELEGRAM
+# ВАШ TELEGRAM ID (чтобы у вас был безлимит)
+ADMIN_ID = 123456789  # <-- ЗАМЕНИТЕ НА ВАШ ID
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
@@ -83,25 +84,41 @@ async def add_text_to_image(image_data: bytes, text: str) -> BufferedInputFile:
     output.seek(0)
     return BufferedInputFile(output.read(), filename="image_with_text.jpg")
 
-# --- Генерация картинки (с повторными попытками) ---
+# --- Генерация картинки (Hugging Face + Резерв) ---
 async def generate_image_hf(prompt: str):
     enhanced = await enhance_image_prompt(prompt)
     API_URL = "https://api-inference.huggingface.co/models/black-forest-labs/FLUX.1-schnell"
     headers = {"Authorization": f"Bearer {HF_TOKEN}"}
     payload = {"inputs": enhanced}
     
-    for attempt in range(3): # 3 попытки
+    # Пытаемся получить картинку с Hugging Face (3 попытки)
+    for attempt in range(3):
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.post(API_URL, headers=headers, json=payload, timeout=20) as resp:
+                    if resp.status == 200:
+                        return await resp.read(), None
+                    elif resp.status == 503:
+                        await asyncio.sleep(3)
+                        continue
+                    else:
+                        break
+        except Exception as e:
+            print(f"Ошибка HF: {e}")
+            break
+
+    # Если Hugging Face не справился, используем Pollinations (как запасной вариант)
+    print("Hugging Face недоступен, переключаемся на Pollinations...")
+    try:
+        poll_url = f"https://image.pollinations.ai/prompt/{enhanced}?width=1024&height=1024&nologo=true"
         async with aiohttp.ClientSession() as session:
-            async with session.post(API_URL, headers=headers, json=payload) as resp:
+            async with session.get(poll_url, timeout=30) as resp:
                 if resp.status == 200:
                     return await resp.read(), None
-                elif resp.status == 503:
-                    # Сервер занят, ждем 5 секунд и пробуем снова
-                    await asyncio.sleep(5)
-                else:
-                    err = await resp.text()
-                    return None, f"Код: {resp.status}. {err[:100]}"
-    return None, "Сервер Hugging Face перегружен. Попробуйте позже."
+    except Exception as e:
+        print(f"Ошибка Pollinations: {e}")
+
+    return None, "Серверы перегружены. Попробуйте позже."
 
 # --- Генерация текста ---
 async def generate_content(topic: str, style: str, is_weekly: bool = False) -> str:
@@ -191,7 +208,7 @@ async def start(msg: Message):
 
 @dp.callback_query(F.data == "back_main")
 async def cb_back_main(call: CallbackQuery, state: FSMContext):
-    await state.clear()
+    await state.clear() # Сбрасываем все состояния
     try: await call.message.delete()
     except: pass 
     await call.message.answer("Главное меню:", reply_markup=main_menu())
@@ -235,7 +252,7 @@ async def handle_post(msg: Message, state: FSMContext):
     text = await generate_content(msg.text, data.get("style", "friendly"))
     await wait_msg.delete()
     await msg.answer(text, parse_mode="Markdown", reply_markup=post_actions_kb())
-    await state.clear()
+    await state.clear() # СБРОС
 
 @dp.message(GenState.waiting_topic_week)
 async def handle_week(msg: Message, state: FSMContext):
@@ -248,7 +265,7 @@ async def handle_week(msg: Message, state: FSMContext):
     text = await generate_content(msg.text, data.get("style", "friendly"), is_weekly=True)
     await wait_msg.delete()
     await msg.answer(text, parse_mode="Markdown", reply_markup=back_to_menu_kb())
-    await state.clear()
+    await state.clear() # СБРОС
 
 # --- Картинки ---
 @dp.callback_query(F.data == "action_image")
@@ -260,8 +277,6 @@ async def action_image(call: CallbackQuery, state: FSMContext):
 @dp.message(GenState.waiting_image_prompt)
 async def handle_image_prompt(msg: Message, state: FSMContext):
     await state.update_data(image_prompt=msg.text)
-    # Спрашиваем, нужен ли текст
-    await state.set_state(GenState.waiting_image_text) # Временное состояние
     await msg.answer(
         "Хочешь наложить текст на картинку?", 
         reply_markup=image_options_kb()
@@ -275,6 +290,7 @@ async def img_just(call: CallbackQuery, state: FSMContext):
     allowed, reason = check_limit(call.from_user.id)
     if not allowed:
         await call.message.answer("😔 Лимит исчерпан.", reply_markup=buy_kb())
+        await state.clear()
         return
         
     wait_msg = await call.message.answer(f"🎨 Рисую... ({reason})")
@@ -282,17 +298,21 @@ async def img_just(call: CallbackQuery, state: FSMContext):
     
     if image_bytes:
         await wait_msg.delete()
-        await call.message.answer_photo(photo=BufferedInputFile(image_bytes, filename="img.jpg"), caption="Готово!", reply_markup=back_to_menu_kb())
+        await call.message.answer_photo(
+            photo=BufferedInputFile(image_bytes, filename="img.jpg"), 
+            caption="Готово!", 
+            reply_markup=back_to_menu_kb()
+        )
     else:
         await wait_msg.delete()
         await call.message.answer(f"Не удалось сгенерировать: {error}", reply_markup=back_to_menu_kb())
     
-    await state.clear()
+    await state.clear() # СБРОС состояния
     await call.answer()
 
 @dp.callback_query(F.data == "img_with_text")
 async def img_with_text(call: CallbackQuery, state: FSMContext):
-    await state.set_state(GenState.waiting_image_text) # Уже в нужном состоянии
+    await state.set_state(GenState.waiting_image_text)
     await call.message.edit_text("Напиши текст, который нужно наложить на картинку (например: 'СКИДКА 20%'):")
     await call.answer()
 
@@ -301,6 +321,7 @@ async def handle_image_text(msg: Message, state: FSMContext):
     allowed, reason = check_limit(msg.from_user.id)
     if not allowed:
         await msg.answer("😔 Лимит исчерпан.", reply_markup=buy_kb())
+        await state.clear()
         return
     
     data = await state.get_data()
@@ -321,7 +342,7 @@ async def handle_image_text(msg: Message, state: FSMContext):
         await wait_msg.delete()
         await msg.answer(f"Не удалось сгенерировать: {error}", reply_markup=back_to_menu_kb())
         
-    await state.clear()
+    await state.clear() # СБРОС
 
 # --- Автопостинг ---
 @dp.callback_query(F.data == "publish_channel")
